@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import {
-  Briefcase,
   Crosshair,
   Eraser,
   Mic,
@@ -473,28 +472,6 @@ export function App() {
             title="Xóa nhanh màn hình (Alt+C)"
           >
             <Eraser size={12} />
-          </button>
-
-          <button
-            type="button"
-            className="hud-btn"
-            onClick={() => {
-              const isTauri = Boolean(
-                (window as unknown as { __TAURI_INTERNALS__?: unknown })
-                  .__TAURI_INTERNALS__
-              );
-              if (!isTauri) {
-                window.open("?mode=job-hunter", "_blank");
-                return;
-              }
-              invoke("open_job_hunter_window").catch((err) => {
-                setErrorMsg(`Không mở được Auto Job Hunter: ${String(err)}`);
-              });
-            }}
-            title="Mở Auto Job Hunter trong cửa sổ độc lập"
-          >
-            <Briefcase size={12} />
-            Auto Job Hunter
           </button>
 
           <button

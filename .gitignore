@@ -1,6 +1,5 @@
 ﻿# Dependencies
 node_modules/
-src-tauri/job-hunter-sidecar/node_modules/
 
 # Build outputs
 dist/

@@ -1,7 +1,6 @@
 mod ai;
 mod audio;
 mod config;
-mod job_hunter;
 mod stealth;
 mod vision;
 
@@ -543,7 +542,6 @@ pub fn run() {
                 stealth_status: Mutex::new(stealth_status),
                 click_through: AtomicBool::new(false),
             });
-            app.manage(job_hunter::JobHunterState::new(&handle));
 
             let _ = register_global_hotkeys(&handle);
             Ok(())
@@ -553,10 +551,6 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
-                }
-            } else if window.label() == job_hunter::JOB_HUNTER_WINDOW_LABEL {
-                if let WindowEvent::CloseRequested { .. } = event {
-                    window.app_handle().state::<job_hunter::JobHunterState>().shutdown();
                 }
             }
         })
@@ -579,23 +573,6 @@ pub fn run() {
             gemini_web_stream_done,
             gemini_web_stream_error,
             clear_session,
-            job_hunter::open_job_hunter_window,
-            job_hunter::jh_get_config,
-            job_hunter::jh_save_config,
-            job_hunter::jh_import_copilot_api_key,
-            job_hunter::jh_get_state,
-            job_hunter::jh_upload_cv,
-            job_hunter::jh_analyze_cv_and_discover,
-            job_hunter::jh_start_hunt,
-            job_hunter::jh_pause_hunt,
-            job_hunter::jh_resume_hunt,
-            job_hunter::jh_stop_hunt,
-            job_hunter::jh_resolve_auth_gate,
-            job_hunter::jh_focus_browser,
-            job_hunter::jh_approve_and_submit,
-            job_hunter::jh_confirm_manual_submit,
-            job_hunter::jh_skip_approval,
-            job_hunter::jh_clear_profile_session,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StealthVoice Copilot");
