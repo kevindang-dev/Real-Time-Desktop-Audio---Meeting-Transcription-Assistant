@@ -1,0 +1,15 @@
+{
+  "version": "1.4.5.dev0",
+  "integration_state_schema": 1,
+  "installed_integrations": [
+    "agy"
+  ],
+  "integration_settings": {
+    "agy": {
+      "invoke_separator": "-",
+      "ai_skills": true
+    }
+  },
+  "integration": "agy",
+  "default_integration": "agy"
+}

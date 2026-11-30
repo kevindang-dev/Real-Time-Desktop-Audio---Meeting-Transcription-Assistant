@@ -1,0 +1,9 @@
+{
+  "ai": "agy",
+  "integration": "agy",
+  "here": true,
+  "script": "ps",
+  "feature_numbering": "sequential",
+  "speckit_version": "1.4.5.dev0",
+  "ai_skills": true
+}

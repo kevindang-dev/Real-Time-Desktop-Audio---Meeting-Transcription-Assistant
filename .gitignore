@@ -1,0 +1,21 @@
+﻿# Dependencies
+node_modules/
+src-tauri/job-hunter-sidecar/node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Env & local secrets
+.env
+.env.*
+!.env.example
+*.local

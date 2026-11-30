@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "gemini-web",
+  "description": "Allow the hidden gemini_web window on gemini.google.com to stream chunks back to Rust",
+  "local": false,
+  "windows": ["gemini_web"],
+  "remote": {
+    "urls": [
+      "https://gemini.google.com",
+      "https://gemini.google.com/*"
+    ]
+  },
+  "permissions": [
+    "core:event:default"
+  ]
+}
