@@ -1,10 +1,14 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  AppConfig,
-  AudioDeviceInfo,
-  ConnectionMode,
-  StealthStatus,
+import {
+  DEFAULT_GEMINI_WEB_PRIMING_PROMPT,
+  type AppConfig,
+  type AudioDeviceInfo,
+  type ConnectionMode,
+  type GeminiWebSessionStatus,
+  type LlmProvider,
+  type StealthStatus,
+  type SttProvider,
 } from "../types";
 
 interface SettingsDrawerProps {
@@ -12,27 +16,30 @@ interface SettingsDrawerProps {
   devices: AudioDeviceInfo[];
   selectedDevice: string;
   stealth: StealthStatus | null;
+  sessionStatus: GeminiWebSessionStatus | null;
+  primingSession: boolean;
+  onPrimeSession: () => Promise<void>;
   onSelectDevice: (name: string) => void;
   onSave: (next: AppConfig) => Promise<void>;
   onClose: () => void;
   onRunDemo: () => void;
 }
 
-const GEMINI_LLM_PRESETS = [
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (Mặc định - Tự chuyển khi bận)" },
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (Siêu nhanh, ít quá tải)" },
+const LLM_PRESETS = [
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (TTFT cực thấp - thinkingBudget=0)" },
+  { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite (Siêu nhẹ, phản hồi tức thì)" },
+  { id: "llama-3.3-70b-versatile", label: "Groq Llama 3.3 70B Versatile (Ultra-low TTFT)" },
+  { id: "gpt-4o-mini", label: "OpenAI GPT-4o Mini (Nhanh, ổn định)" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (Siêu nhanh)" },
   { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash (Nhanh, ổn định)" },
-  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash (Cân bằng, ổn định)" },
-  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite (Nhẹ, dự phòng)" },
-  { id: "gemini-4-argon", label: "Gemini 4 Argon (Cân bằng)" },
-  { id: "gemini-4-neon", label: "Gemini 4 Neon (Suy luận sâu)" },
-  { id: "gemini-4-carbon", label: "Gemini 4 Carbon (Cao cấp nhất)" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (Cân bằng)" },
 ];
 
-const GEMINI_STT_PRESETS = [
-  { id: "gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe (Chuyên STT - Mặc định)" },
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (Dự phòng siêu nhanh)" },
-  { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash (Dự phòng ổn định)" },
+const STT_PRESETS = [
+  { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite (HTTP STT nhanh)" },
+  { id: "gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe (Chuyên STT)" },
+  { id: "whisper-large-v3-turbo", label: "Groq Whisper Large v3 Turbo (HTTP siêu nhanh)" },
+  { id: "whisper-1", label: "OpenAI Whisper-1 (HTTP)" },
 ];
 
 export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
@@ -40,6 +47,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   devices,
   selectedDevice,
   stealth,
+  sessionStatus,
+  primingSession,
+  onPrimeSession,
   onSelectDevice,
   onSave,
   onClose,
@@ -51,11 +61,88 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [togglingWeb, setTogglingWeb] = useState(false);
+  const [togglingPrimed, setTogglingPrimed] = useState(false);
   const [webStatusMsg, setWebStatusMsg] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const isPresetLlm = GEMINI_LLM_PRESETS.some((p) => p.id === draft.llmModel);
-  const isPresetStt = GEMINI_STT_PRESETS.some((p) => p.id === draft.sttModel);
+  useEffect(() => {
+    setDraft((prev) => ({
+      ...prev,
+      geminiWebPrimed: config.geminiWebPrimed,
+      geminiWebPrimedUrl: config.geminiWebPrimedUrl,
+    }));
+  }, [config.geminiWebPrimed, config.geminiWebPrimedUrl]);
+
+  const isPresetLlm = LLM_PRESETS.some((p) => p.id === draft.llmModel);
+  const isPresetStt = STT_PRESETS.some((p) => p.id === draft.sttModel);
+  const isPrimed = sessionStatus ? sessionStatus.primed : draft.geminiWebPrimed;
+
+  const buildNormalizedConfig = (): AppConfig => {
+    const parsedJargon = jargonInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      ...draft,
+      geminiWebUrl:
+        draft.geminiWebUrl.trim() || "https://gemini.google.com/app",
+      geminiWebChatName:
+        draft.geminiWebChatName.trim() || "interview copillot ready",
+      geminiWebPrimingPrompt:
+        draft.geminiWebPrimingPrompt.trim() ||
+        DEFAULT_GEMINI_WEB_PRIMING_PROMPT,
+      sttModel: draft.sttModel.trim() || "gemini-2.5-flash-lite",
+      llmModel: draft.llmModel.trim() || "gemini-2.5-flash",
+      geminiApiKey: draft.geminiApiKey.trim(),
+      deepgramApiKey: draft.deepgramApiKey.trim(),
+      groqApiKey: draft.groqApiKey.trim(),
+      openaiApiKey: draft.openaiApiKey.trim(),
+      customJargon: parsedJargon,
+    };
+  };
+
+  const handlePrimeFromSettings = async () => {
+    setWebStatusMsg(null);
+    setSaveError(null);
+    try {
+      const normalized = buildNormalizedConfig();
+      setDraft(normalized);
+      await onSave(normalized);
+      await onPrimeSession();
+      setWebStatusMsg(
+        "Đã nạp Master Priming Prompt 1 lần thành công. Từ giờ câu hỏi sẽ gửi trần 100%."
+      );
+    } catch (err) {
+      setWebStatusMsg(`Lỗi khi nạp luật: ${String(err)}`);
+    }
+  };
+
+  const handleToggleManualPrimed = async () => {
+    setWebStatusMsg(null);
+    setSaveError(null);
+    setTogglingPrimed(true);
+    try {
+      const next = !isPrimed;
+      const updatedStatus = await invoke<GeminiWebSessionStatus>(
+        "set_gemini_web_primed",
+        { primed: next }
+      );
+      setDraft((prev) => ({
+        ...prev,
+        geminiWebPrimed: updatedStatus.primed,
+        geminiWebPrimedUrl: updatedStatus.primedUrl,
+      }));
+      setWebStatusMsg(
+        updatedStatus.primed
+          ? "Đã đánh dấu cuộc trò chuyện là Đã nạp sẵn (Session: Primed ✓)."
+          : "Đã đặt lại trạng thái về Chưa nạp luật."
+      );
+    } catch (err) {
+      setWebStatusMsg(`Không thể cập nhật trạng thái Primed: ${String(err)}`);
+    } finally {
+      setTogglingPrimed(false);
+    }
+  };
 
   const handleToggleGeminiWeb = async (visible: boolean) => {
     setWebStatusMsg(null);
@@ -97,19 +184,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     setSaving(true);
     setSaveError(null);
     try {
-      const parsedJargon = jargonInput
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      await onSave({
-        ...draft,
-        geminiWebUrl:
-          draft.geminiWebUrl.trim() || "https://gemini.google.com/app",
-        sttModel: draft.sttModel.trim() || "gemini-3.5-transcribe",
-        llmModel: draft.llmModel.trim() || "gemini-4-hydrogen",
-        geminiApiKey: draft.geminiApiKey.trim(),
-        customJargon: parsedJargon,
-      });
+      await onSave(buildNormalizedConfig());
       onClose();
     } catch (err) {
       setSaveError(`Không thể lưu cài đặt: ${String(err)}`);
@@ -142,7 +217,85 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
       </div>
 
       <div className="settings-section">
-        <h3>Chế độ Kết nối Gemini</h3>
+        <h3>Nghe &amp; Ra Chữ Thời Gian Thực (Streaming STT)</h3>
+        <div className="settings-grid">
+          <div className="field-group">
+            <label>Nguồn STT ưu tiên</label>
+            <select
+              value={draft.sttProvider}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  sttProvider: e.target.value as SttProvider,
+                })
+              }
+            >
+              <option value="auto">Tự động (Ưu tiên Deepgram WS → Groq → Gemini)</option>
+              <option value="deepgram_ws">Deepgram WebSocket (Ra chữ tức thì)</option>
+              <option value="groq_whisper">Groq Whisper HTTP (Siêu nhanh)</option>
+              <option value="openai_whisper">OpenAI Whisper HTTP</option>
+              <option value="gemini_stt">Gemini REST STT (Fallback)</option>
+            </select>
+          </div>
+          <div className="field-group">
+            <label>Deepgram Model</label>
+            <select
+              value={draft.deepgramModel}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  deepgramModel: e.target.value as "nova-3" | "nova-2",
+                })
+              }
+            >
+              <option value="nova-3">Nova-3 (Chính xác &amp; Nhanh nhất)</option>
+              <option value="nova-2">Nova-2 (Ổn định)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="field-group">
+          <label>
+            Deepgram API Key (Streaming WebSocket PCM16 - Ưu tiên số 1)
+          </label>
+          <input
+            type="password"
+            placeholder="Token Deepgram (hiện chữ ngay lúc người nói đang nói)..."
+            value={draft.deepgramApiKey}
+            onChange={(e) =>
+              setDraft({ ...draft, deepgramApiKey: e.target.value })
+            }
+          />
+        </div>
+
+        <div className="settings-grid">
+          <div className="field-group">
+            <label>Groq API Key (Whisper / Llama 3.3)</label>
+            <input
+              type="password"
+              placeholder="gsk_..."
+              value={draft.groqApiKey}
+              onChange={(e) =>
+                setDraft({ ...draft, groqApiKey: e.target.value })
+              }
+            />
+          </div>
+          <div className="field-group">
+            <label>OpenAI API Key (Whisper-1 / GPT-4o-mini)</label>
+            <input
+              type="password"
+              placeholder="sk-..."
+              value={draft.openaiApiKey}
+              onChange={(e) =>
+                setDraft({ ...draft, openaiApiKey: e.target.value })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h3>Chế độ Trả lời AI (LLM)</h3>
         <div className="mode-selector">
           <label
             className={`mode-option ${
@@ -164,10 +317,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             <div>
               <strong>
                 Gemini Web Pro{" "}
-                <span className="mode-badge">Khuyên dùng</span>
+                <span className="mode-badge">Pre-warmed</span>
               </strong>
               <div className="settings-hint">
-                Dùng gói Pro không giới hạn, không lỗi 429, không cần API Key.
+                Dùng gói Pro không giới hạn qua WebView ngầm + MutationObserver &lt;50ms.
               </div>
             </div>
           </label>
@@ -190,9 +343,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               }
             />
             <div>
-              <strong>Gemini API Key (Google AI Studio)</strong>
+              <strong>API Key Trực tiếp (SSE Streaming TTFT &lt;800ms)</strong>
               <div className="settings-hint">
-                Gọi trực tiếp Gemini REST API bằng API Key cá nhân.
+                Gọi thẳng Gemini 2.5 Flash (tắt thinking), Groq Llama 3.3, hoặc OpenAI GPT-4o-mini.
               </div>
             </div>
           </label>
@@ -200,27 +353,77 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
         {draft.connectionMode === "gemini_web" ? (
           <>
-            <div className="field-group">
-              <label>Link Gem hoặc Gemini URL</label>
-              <input
-                type="url"
-                placeholder="https://gemini.google.com/app"
-                value={draft.geminiWebUrl}
-                onChange={(e) =>
-                  setDraft({ ...draft, geminiWebUrl: e.target.value })
-                }
-              />
-              <span className="settings-hint">
-                Mặc định <code>https://gemini.google.com/app</code>. Gợi ý dán
-                link Gem đã cài sẵn CV &amp; văn phong nói tự nhiên để trả lời
-                nhanh và sát hồ sơ nhất.
-              </span>
+            <div className="settings-grid">
+              <div className="field-group">
+                <label>Link Gem hoặc Gemini URL</label>
+                <input
+                  type="url"
+                  placeholder="https://gemini.google.com/app"
+                  value={draft.geminiWebUrl}
+                  onChange={(e) =>
+                    setDraft({ ...draft, geminiWebUrl: e.target.value })
+                  }
+                />
+              </div>
+              <div className="field-group">
+                <label>Tên cuộc trò chuyện cố định</label>
+                <input
+                  type="text"
+                  placeholder="interview copillot ready"
+                  value={draft.geminiWebChatName}
+                  onChange={(e) =>
+                    setDraft({ ...draft, geminiWebChatName: e.target.value })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="gemini-prime-box">
+              <div className="gemini-prime-header">
+                <span
+                  className={`hud-prime-pill ${
+                    isPrimed ? "primed" : "unprimed"
+                  }`}
+                >
+                  {isPrimed ? "Session: Primed ✓" : "Chưa nạp luật"}
+                </span>
+                <span className="settings-hint">
+                  {(sessionStatus?.primedUrl || draft.geminiWebPrimedUrl)
+                    ? `ID đã lưu: ${
+                        (sessionStatus?.primedUrl || draft.geminiWebPrimedUrl)
+                          .replace("https://gemini.google.com", "")
+                      }`
+                    : "Chưa gắn ID cuộc trò chuyện đã nạp"}
+                </span>
+              </div>
+              <div className="gemini-web-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handlePrimeFromSettings}
+                  disabled={primingSession || togglingWeb}
+                >
+                  {primingSession
+                    ? "Đang nạp luật..."
+                    : isPrimed
+                      ? "Re-prime (Nạp lại 1 lần)"
+                      : "Nạp luật 1 lần (Prime)"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleToggleManualPrimed}
+                  disabled={togglingPrimed || primingSession}
+                >
+                  {isPrimed ? "Đặt lại chưa nạp" : "Đánh dấu đã nạp sẵn"}
+                </button>
+              </div>
             </div>
 
             <div className="gemini-web-actions">
               <button
                 type="button"
-                className="btn-primary"
+                className="btn-secondary"
                 onClick={() => handleToggleGeminiWeb(true)}
                 disabled={togglingWeb}
               >
@@ -245,13 +448,63 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             )}
 
             <div className="field-group">
+              <label className="settings-toggle-row">
+                <input
+                  type="checkbox"
+                  checked={draft.geminiWebAutoPrimeNewChat}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      geminiWebAutoPrimeNewChat: e.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  Tự động nạp luật 1 lần nếu mở cuộc trò chuyện mới chưa nạp
+                </span>
+              </label>
+            </div>
+
+            <div className="field-group">
               <label>
-                Gemini API Key (Tùy chọn cho STT siêu nhanh)
-                <span style={{ color: "#94a3b8" }}>Để trống vẫn dùng bình thường</span>
+                Master Priming Prompt (Chỉ gửi 1 lần khi Prime)
+                <button
+                  type="button"
+                  className="link-reset-btn"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      geminiWebPrimingPrompt: DEFAULT_GEMINI_WEB_PRIMING_PROMPT,
+                    })
+                  }
+                >
+                  Khôi phục mặc định
+                </button>
+              </label>
+              <textarea
+                rows={6}
+                value={draft.geminiWebPrimingPrompt}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    geminiWebPrimingPrompt: e.target.value,
+                  })
+                }
+              />
+              <div className="settings-hint">
+                Biến tự động chèn: <code>{"{{LANGUAGE_RULE}}"}</code> và{" "}
+                <code>{"{{CV_CONTEXT}}"}</code>. Khi chạy phỏng vấn thật, app
+                chỉ gửi nguyên văn câu hỏi trần.
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label>
+                Gemini API Key (Tùy chọn cho STT nếu không dùng Deepgram/Groq)
               </label>
               <input
                 type="password"
-                placeholder="Tùy chọn: AIza... (nếu muốn tách bước nghe STT qua API)"
+                placeholder="AIza..."
                 value={draft.geminiApiKey}
                 onChange={(e) =>
                   setDraft({ ...draft, geminiApiKey: e.target.value })
@@ -264,7 +517,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             <div className="field-group">
               <label>
                 Gemini API Key
-                <span style={{ color: "#38bdf8" }}>Dùng cho cả Thu âm STT &amp; LLM</span>
+                <span style={{ color: "#38bdf8" }}>Dùng cho Gemini Flash / Vision / STT</span>
               </label>
               <input
                 type="password"
@@ -278,7 +531,24 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
             <div className="settings-grid">
               <div className="field-group">
-                <label>Model Nghe &amp; Chép lời (STT)</label>
+                <label>Provider LLM</label>
+                <select
+                  value={draft.llmProvider}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      llmProvider: e.target.value as LlmProvider,
+                    })
+                  }
+                >
+                  <option value="auto">Tự động theo mã Model</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="groq">Groq (Llama 3.3)</option>
+                  <option value="openai">OpenAI (GPT-4o)</option>
+                </select>
+              </div>
+              <div className="field-group">
+                <label>Model HTTP STT Fallback</label>
                 <select
                   value={isPresetStt ? draft.sttModel : "__custom_stt__"}
                   onChange={(e) => {
@@ -287,7 +557,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     }
                   }}
                 >
-                  {GEMINI_STT_PRESETS.map((p) => (
+                  {STT_PRESETS.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}
                     </option>
@@ -297,39 +567,55 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   )}
                 </select>
               </div>
-
-              <div className="field-group">
-                <label>Chọn nhanh Model LLM</label>
-                <select
-                  value={isPresetLlm ? draft.llmModel : "__custom__"}
-                  onChange={(e) => {
-                    if (e.target.value !== "__custom__") {
-                      setDraft({ ...draft, llmModel: e.target.value });
-                    }
-                  }}
-                >
-                  {GEMINI_LLM_PRESETS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                  {!isPresetLlm && (
-                    <option value="__custom__">
-                      Tùy chỉnh: {draft.llmModel || "Custom"}
-                    </option>
-                  )}
-                </select>
-              </div>
             </div>
 
             <div className="field-group">
-              <label>Custom Model ID (Tùy chỉnh mã model LLM)</label>
+              <label>Chọn nhanh Model LLM</label>
+              <select
+                value={isPresetLlm ? draft.llmModel : "__custom__"}
+                onChange={(e) => {
+                  if (e.target.value !== "__custom__") {
+                    setDraft({ ...draft, llmModel: e.target.value });
+                  }
+                }}
+              >
+                {LLM_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+                {!isPresetLlm && (
+                  <option value="__custom__">
+                    Tùy chỉnh: {draft.llmModel || "Custom"}
+                  </option>
+                )}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label>Custom Model ID</label>
               <input
                 type="text"
-                placeholder="Dán mã model từ Google AI Studio (vd: gemini-4-hydrogen)..."
+                placeholder="gemini-2.5-flash, llama-3.3-70b-versatile, gpt-4o-mini..."
                 value={draft.llmModel}
                 onChange={(e) => setDraft({ ...draft, llmModel: e.target.value })}
               />
+            </div>
+
+            <div className="field-group">
+              <label className="settings-toggle-row">
+                <input
+                  type="checkbox"
+                  checked={draft.enableGoogleSearch}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      enableGoogleSearch: e.target.checked,
+                    })
+                  }
+                />
+                <span>Bật Google Search Grounding (tăng trễ 1–3 giây)</span>
+              </label>
             </div>
           </>
         )}
@@ -365,14 +651,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             />
             <span>Tự động đính kèm ảnh màn hình khi có câu hỏi giọng nói</span>
           </label>
-          <span className="settings-hint">
-            Mặc định tắt để tiết kiệm tốc độ; ưu tiên bấm Alt + S khi cần đọc màn hình.
-          </span>
         </div>
       </div>
 
       <div className="settings-section">
-        <h3>Thu âm Hệ thống &amp; Nhận diện dứt câu (VAD)</h3>
+        <h3>Thu âm Hệ thống &amp; Endpointing VAD (Phản xạ nhanh)</h3>
         <div className="field-group">
           <label>Nguồn âm thanh đầu ra (WASAPI Loopback)</label>
           <select
@@ -387,14 +670,43 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             ))}
           </select>
         </div>
+
+        <div className="vad-presets">
+          <button
+            type="button"
+            className={`btn-preset ${draft.vadSilenceMs <= 400 ? "active" : ""}`}
+            onClick={() => setDraft({ ...draft, vadSilenceMs: 350 })}
+          >
+            Siêu nhanh (350ms)
+          </button>
+          <button
+            type="button"
+            className={`btn-preset ${
+              draft.vadSilenceMs > 400 && draft.vadSilenceMs <= 600
+                ? "active"
+                : ""
+            }`}
+            onClick={() => setDraft({ ...draft, vadSilenceMs: 500 })}
+          >
+            Khuyên dùng (500ms)
+          </button>
+          <button
+            type="button"
+            className={`btn-preset ${draft.vadSilenceMs > 600 ? "active" : ""}`}
+            onClick={() => setDraft({ ...draft, vadSilenceMs: 750 })}
+          >
+            Chờ kỹ (750ms)
+          </button>
+        </div>
+
         <div className="settings-grid">
           <div className="field-group">
             <label>
-              Ngưỡng ngắt câu (VAD) <span>{draft.vadSilenceMs} ms</span>
+              Endpointing / Chờ im lặng <span>{draft.vadSilenceMs} ms</span>
             </label>
             <input
               type="range"
-              min={600}
+              min={300}
               max={1500}
               step={50}
               value={draft.vadSilenceMs}
@@ -428,7 +740,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         <h3>Ngữ cảnh cá nhân &amp; CV ứng tuyển</h3>
         <div className="field-group">
           <label>
-            Hồ sơ CV, Dự án &amp; Kinh nghiệm (AI dùng trả lời tiếng Anh)
+            Hồ sơ CV, Dự án &amp; Kinh nghiệm
             <label
               style={{
                 color: "#38bdf8",
@@ -446,8 +758,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </label>
           </label>
           <textarea
-            rows={4}
-            placeholder="Senior Backend Engineer (6 yrs Go/Rust/K8s). Led payment ledger migration with idempotency keys cutting p99 latency by 42%..."
+            rows={3}
+            placeholder="Senior Backend Engineer (6 yrs Go/Rust/K8s)..."
             value={draft.personalContext}
             onChange={(e) =>
               setDraft({ ...draft, personalContext: e.target.value })

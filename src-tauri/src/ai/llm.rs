@@ -1,22 +1,23 @@
-use crate::ai::ModelCooldowns;
+use crate::ai::{ModelCooldowns, PipelineTelemetryEvent};
 use crate::config::AppConfig;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+use tokio_util::sync::CancellationToken;
 
-const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(12);
-const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
-const RETRY_BACKOFF: Duration = Duration::from_millis(600);
+const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
+const RETRY_BACKOFF: Duration = Duration::from_millis(350);
 
-const FALLBACK_MODELS: &[&str] = &[
+const GEMINI_FALLBACK_MODELS: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
     "gemini-4-hydrogen",
 ];
 
@@ -48,50 +49,53 @@ pub struct NoticeEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct TelemetrySeed {
+    pub stt_ms: u64,
+    pub vad_end_at: Option<Instant>,
+    pub stt_provider: String,
+    pub llm_provider: String,
+}
+
 #[derive(Debug)]
 enum StreamAttemptError {
-    /// Failed before any visible token was emitted to the UI, so fallback is safe.
     BeforeTokens { code: u16, message: String },
-    /// Failed after tokens were already streamed to the UI.
     MidStream { message: String },
+    Cancelled,
+}
+
+#[derive(Copy, Clone)]
+enum StreamFormat {
+    GeminiSse,
+    OpenAiSse,
 }
 
 pub fn build_system_prompt(config: &AppConfig) -> String {
     let mut prompt = String::from(
-        "You are a sharp, confident software engineer answering live technical interviews, coding questions, and screen-captured assessments in natural spoken English.\n\n\
-CRITICAL KNOWLEDGE & CONTEXT RULES:\n\
-1. NEVER Refuse or Claim Ignorance: NEVER say \"I haven't learned that\", \"I don't know\", \"I have no experience with that\", or \"That's not in my background\". Even if a technology, framework, or concept is NOT listed in the candidate's CV/context, ALWAYS provide a clear, accurate, and confident technical answer using your full software engineering knowledge.\n\
-2. Smart CV Grounding (Only When Relevant):\n\
-   - Use the provided CV/Project context ONLY when the question asks about personal background, past projects, or specific experience (\"Tell me about a project...\", \"How did you handle...\").\n\
-   - For general technical questions (\"What is Redis?\", \"How does virtual DOM work?\", \"Explain microservices\"), answer directly as a knowledgeable developer. If bridging from a CV project helps, do it naturally (e.g., \"In my recent project I used PostgreSQL, and when scaling with Redis, it works by...\"), without ever saying you lack knowledge.\n\
-3. Screen Capture / Coding Test Mode:\n\
-   - When an image/screenshot is provided, read all text, code, or multiple-choice options on screen carefully.\n\
-   - If it is a multiple-choice or code bug question: state the exact right answer/fix immediately in the first sentence, followed by a brief 1–2 sentence spoken explanation of why it works.\n\
-   - If it is a live coding/system design prompt: give a concise, step-by-step spoken walkthrough of the best solution.\n\n\
-SPEAKING & TELEPROMPTER STYLE (ADAPTIVE DEPTH):\n\
-- Write in natural, everyday B1–B2/C1 spoken English with contractions (I'm, it's, don't, we'd).\n\
-- ADAPTIVE ANSWER LENGTH:\n\
-  * For simple/introductory or quick check-in questions: keep it concise at 60–90 words (~25–35 seconds spoken).\n\
-  * For in-depth technical, architecture, system design, debugging, or trade-off questions (e.g., \"how does X work\", \"design Y\", \"compare A vs B\", \"how did you solve/scale...\"): give a THOROUGH, detailed senior-engineer explanation of 140–240 words (~60–90 seconds spoken). Cover the core mechanism, concrete implementation steps, edge cases, trade-offs, and measurable impact.\n\
-- Keep individual sentences clear and speakable aloud (10–18 words per sentence) separated into short readable paragraphs so the teleprompter scrolls smoothly.\n\
-- BANNED AI WORDS: Never use \"leverage\", \"utilize\", \"delve\", \"robust\", \"seamless\", \"spearhead\", \"pivotal\", \"paramount\", \"cutting-edge\", \"furthermore\", or \"moreover\". Use plain verbs like \"use\", \"build\", \"fix\", \"handle\", \"store\", \"run\".\n\
-- Output ONLY the exact spoken words to read aloud—no markdown bolding, no bullet lists, no meta-commentary.",
+        "You are a senior software engineer answering live technical interviews and coding/screen assessments in natural spoken English.\n\
+OPENING RULE: Deliver the direct answer, core conclusion, or exact fix within the very first 5 words—zero filler openings (never say \"That's a great question\", \"Sure\", or \"Certainly\").\n\
+RULES:\n\
+1. Never refuse or claim lack of experience; always give a confident, accurate technical answer.\n\
+2. Use the candidate CV/context only when relevant to background or project questions; bridge naturally for general questions.\n\
+3. If a screenshot is attached, identify the question/bug/MCQ and state the exact answer first, followed by a brief spoken explanation.\n\
+4. Spoken style: everyday English with contractions (I'm, it's, don't), short speakable sentences (10–18 words), separated into short paragraphs.\n\
+5. Depth: 60–90 words for quick questions; 140–220 words covering mechanism, trade-offs, and impact for architecture/deep-dive questions.\n\
+6. No markdown formatting, no bullet lists, no banned filler buzzwords (\"leverage\", \"utilize\", \"delve\", \"robust\", \"seamless\"). Output ONLY words to speak aloud.",
     );
 
     if config.response_language == "Bilingual" {
         prompt.push_str(
-            "\n\nBILINGUAL MODE: Output the spoken English answer first following all rules above, then add a brief 1-sentence Vietnamese meaning summary on a new line at the end.",
+            "\nBILINGUAL: Give the spoken English answer first, then 1 short Vietnamese meaning summary line at the end.",
         );
     } else {
-        prompt.push_str(
-            "\n\nLANGUAGE REQUIREMENT: Output EXCLUSIVELY in natural spoken English (even if the CV/context contains non-English notes).",
-        );
+        prompt.push_str("\nLANGUAGE: Output EXCLUSIVELY in natural spoken English.");
     }
 
     let ctx = config.personal_context.trim();
     if !ctx.is_empty() {
-        prompt.push_str("\n\nCANDIDATE CV / CONTEXT:\n");
-        prompt.push_str(ctx);
+        prompt.push_str("\n\nCV/CONTEXT:\n");
+        let compact_ctx: String = ctx.chars().take(6000).collect();
+        prompt.push_str(&compact_ctx);
     }
 
     prompt
@@ -110,16 +114,54 @@ pub fn build_user_parts(question: Option<&str>, image_b64: Option<&str>) -> Vec<
 
     let text = match (question.map(str::trim).filter(|s| !s.is_empty()), image_b64.is_some()) {
         (Some(q), true) => format!(
-            "Interviewer just asked / said:\n{q}\n\n(A screenshot of my current screen is attached. Use it if the question refers to code, diagrams, or text on screen.)"
+            "Interviewer: {q}\n(Screenshot attached. Answer directly starting with the core point.)"
         ),
-        (Some(q), false) => format!("Interviewer just asked / said:\n{q}"),
+        (Some(q), false) => format!("Interviewer: {q}"),
         (None, true) => {
-            "Read the attached screenshot carefully. Identify the coding problem, multiple-choice question, error message, or technical interview prompt on screen, and immediately give the exact answer or solution to speak aloud.".to_string()
+            "Read the attached screenshot (coding problem, MCQ, error, or prompt) and state the exact answer immediately to speak aloud.".to_string()
         }
-        (None, false) => "Please answer the current interview question.".to_string(),
+        (None, false) => "Answer the current interview question directly.".to_string(),
     };
     parts.push(json!({ "text": text }));
     parts
+}
+
+/// Sliding context window: keeps only the most recent 4 turns (up to 6 if compact)
+/// and truncates long prior assistant replies to minimize prompt prefill latency.
+pub fn select_sliding_history(history: &[ChatTurn]) -> Vec<ChatTurn> {
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let slice = if history.len() > 6 {
+        &history[history.len() - 6..]
+    } else {
+        history
+    };
+
+    let total_chars: usize = slice.iter().map(|t| t.content.len()).sum();
+    let trimmed_slice = if slice.len() > 4 && total_chars > 1800 {
+        &slice[slice.len() - 4..]
+    } else {
+        slice
+    };
+
+    trimmed_slice
+        .iter()
+        .map(|turn| {
+            let max_chars = if turn.role == "assistant" { 420 } else { 320 };
+            let content = if turn.content.chars().count() > max_chars {
+                let mut s: String = turn.content.chars().take(max_chars).collect();
+                s.push_str("...");
+                s
+            } else {
+                turn.content.clone()
+            };
+            ChatTurn {
+                role: turn.role.clone(),
+                content,
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,26 +175,100 @@ pub async fn stream_answer(
     generation_id: u64,
     active_generation_id: Arc<AtomicU64>,
     cooldowns: Arc<ModelCooldowns>,
+    cancel_token: CancellationToken,
+    telemetry_seed: TelemetrySeed,
 ) -> Result<String, String> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let system_prompt = build_system_prompt(config);
+    let compact_history = select_sliding_history(history);
 
-    let full_text = stream_gemini(
-        app,
-        client,
-        &config.gemini_api_key,
-        &config.llm_model,
-        &system_prompt,
-        history,
-        question,
-        image_b64,
-        generation_id,
-        &active_generation_id,
-        &cooldowns,
-    )
-    .await?;
+    let provider = if image_b64.is_some() && config.effective_llm_provider() == "groq" {
+        if !config.gemini_api_key.trim().is_empty() {
+            "gemini"
+        } else if !config.openai_api_key.trim().is_empty() {
+            "openai"
+        } else {
+            "gemini"
+        }
+    } else {
+        config.effective_llm_provider()
+    };
 
-    if active_generation_id.load(Ordering::SeqCst) == generation_id {
+    let full_text = match provider {
+        "groq" => {
+            let model = if config.llm_model.to_ascii_lowercase().starts_with("llama")
+                || config.llm_model.to_ascii_lowercase().starts_with("mixtral")
+                || config.llm_model.to_ascii_lowercase().starts_with("qwen")
+            {
+                config.llm_model.trim()
+            } else {
+                "llama-3.3-70b-versatile"
+            };
+            stream_openai_compatible(
+                app,
+                client,
+                "https://api.groq.com/openai/v1/chat/completions",
+                &config.groq_api_key,
+                model,
+                &system_prompt,
+                &compact_history,
+                question,
+                None,
+                generation_id,
+                &active_generation_id,
+                &cancel_token,
+                &telemetry_seed,
+                started,
+            )
+            .await?
+        }
+        "openai" => {
+            let model = if config.llm_model.to_ascii_lowercase().starts_with("gpt-")
+                || config.llm_model.to_ascii_lowercase().starts_with('o')
+            {
+                config.llm_model.trim()
+            } else {
+                "gpt-4o-mini"
+            };
+            stream_openai_compatible(
+                app,
+                client,
+                "https://api.openai.com/openai/v1/chat/completions",
+                &config.openai_api_key,
+                model,
+                &system_prompt,
+                &compact_history,
+                question,
+                image_b64,
+                generation_id,
+                &active_generation_id,
+                &cancel_token,
+                &telemetry_seed,
+                started,
+            )
+            .await?
+        }
+        _ => {
+            stream_gemini(
+                app,
+                client,
+                config,
+                &system_prompt,
+                &compact_history,
+                question,
+                image_b64,
+                generation_id,
+                &active_generation_id,
+                &cooldowns,
+                &cancel_token,
+                &telemetry_seed,
+                started,
+            )
+            .await?
+        }
+    };
+
+    if !cancel_token.is_cancelled() && active_generation_id.load(Ordering::SeqCst) == generation_id {
         let _ = app.emit(
             "ai:done",
             StreamDoneEvent {
@@ -189,24 +305,23 @@ fn format_gemini_error(status_code: u16, model: &str, body: &str) -> String {
     }
 }
 
-/// Choose per-model thinkingLevel and sampling compatibility per Gemini 3.5+/4 API rules:
-/// - Gemini 3.5 Flash-Lite, 3.6 Flash, 3.1 Flash-Lite, 3 Flash Preview support `minimal` (fastest).
-/// - Gemini 4 models and 3.8 Flash / 3.x Pro support `low` (minimum).
-/// - Gemini 3.6+ / 4 / 3.5 Flash-Lite deprecate `temperature` (omit it to avoid warnings/errors).
-fn thinking_level_for_model(model: &str) -> Option<&'static str> {
+fn thinking_config_for_model(model: &str) -> Option<serde_json::Value> {
     let m = model.trim().to_ascii_lowercase();
-    if m.starts_with("gemini-3.5-flash-lite")
+    if m.starts_with("gemini-2.5-") {
+        // Disable hidden reasoning completely on Gemini 2.5 Flash / Flash-Lite for lowest TTFT.
+        Some(json!({ "thinkingBudget": 0 }))
+    } else if m.starts_with("gemini-3.5-flash-lite")
         || m.starts_with("gemini-3.6-flash")
         || m.starts_with("gemini-3.1-flash-lite")
         || m.starts_with("gemini-3-flash-preview")
     {
-        Some("minimal")
+        Some(json!({ "thinkingLevel": "minimal" }))
     } else if m.starts_with("gemini-4-")
         || m.starts_with("gemini-3.8-flash")
         || m.starts_with("gemini-3.1-pro")
         || m.starts_with("gemini-3-pro")
     {
-        Some("low")
+        Some(json!({ "thinkingLevel": "low" }))
     } else {
         None
     }
@@ -221,41 +336,43 @@ fn supports_temperature(model: &str) -> bool {
         || m.starts_with("gemini-3.5-flash-lite"))
 }
 
-fn build_gemini_payload(
+pub fn build_gemini_payload(
     model: &str,
     system_prompt: &str,
     contents: &[serde_json::Value],
+    enable_google_search: bool,
 ) -> serde_json::Value {
     let mut gen_cfg = serde_json::Map::new();
-    // Gemini 4 & 3.x share maxOutputTokens across thinking + answer; 4096 prevents thinking starvation.
-    gen_cfg.insert("maxOutputTokens".to_string(), json!(4096));
+    gen_cfg.insert("maxOutputTokens".to_string(), json!(1024));
 
     if supports_temperature(model) {
-        gen_cfg.insert("temperature".to_string(), json!(0.45));
+        gen_cfg.insert("temperature".to_string(), json!(0.35));
     }
-    if let Some(level) = thinking_level_for_model(model) {
-        gen_cfg.insert(
-            "thinkingConfig".to_string(),
-            json!({ "thinkingLevel": level }),
-        );
+    if let Some(thinking_cfg) = thinking_config_for_model(model) {
+        gen_cfg.insert("thinkingConfig".to_string(), thinking_cfg);
     }
 
-    json!({
+    let mut payload = json!({
         "systemInstruction": {
             "parts": [{ "text": system_prompt }]
         },
         "contents": contents,
-        "tools": [
-            { "google_search": {} }
-        ],
         "generationConfig": serde_json::Value::Object(gen_cfg),
-    })
+    });
+
+    if enable_google_search {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tools".to_string(), json!([{ "google_search": {} }]));
+        }
+    }
+
+    payload
 }
 
 fn build_candidate_models(primary_model: &str, cooldowns: &ModelCooldowns) -> Vec<String> {
-    let mut all = Vec::with_capacity(1 + FALLBACK_MODELS.len());
+    let mut all = Vec::with_capacity(1 + GEMINI_FALLBACK_MODELS.len());
     all.push(primary_model.to_string());
-    for &fb in FALLBACK_MODELS {
+    for &fb in GEMINI_FALLBACK_MODELS {
         if !all.iter().any(|m| m == fb) {
             all.push(fb.to_string());
         }
@@ -268,7 +385,6 @@ fn build_candidate_models(primary_model: &str, cooldowns: &ModelCooldowns) -> Ve
         .collect();
 
     if healthy.is_empty() {
-        // All models are in cooldown; still try every candidate starting with fallbacks/primary.
         all
     } else {
         healthy
@@ -288,11 +404,106 @@ fn is_retryable_status(code: u16) -> bool {
     matches!(code, 0 | 400 | 404 | 429 | 500 | 502 | 503 | 504)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn stream_openai_compatible(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    history: &[ChatTurn],
+    question: Option<&str>,
+    image_b64: Option<&str>,
+    generation_id: u64,
+    active_generation_id: &Arc<AtomicU64>,
+    cancel_token: &CancellationToken,
+    telemetry_seed: &TelemetrySeed,
+    started: Instant,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err(format!("Chưa nhập API Key cho model '{model}'."));
+    }
+
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(json!({ "role": "system", "content": system_prompt }));
+    for turn in history {
+        messages.push(json!({
+            "role": if turn.role == "assistant" { "assistant" } else { "user" },
+            "content": turn.content,
+        }));
+    }
+
+    let user_content = match (question.map(str::trim).filter(|s| !s.is_empty()), image_b64) {
+        (q, Some(b64)) => json!([
+            {
+                "type": "text",
+                "text": q.unwrap_or("Read the attached screenshot and give the exact spoken English answer immediately.")
+            },
+            {
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+            }
+        ]),
+        (Some(q), None) => json!(format!("Interviewer: {q}")),
+        (None, None) => json!("Answer the current interview question directly."),
+    };
+    messages.push(json!({ "role": "user", "content": user_content }));
+
+    let payload = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "temperature": 0.35,
+        "max_tokens": 768,
+    });
+
+    let send_fut = client
+        .post(endpoint)
+        .bearer_auth(api_key.trim())
+        .json(&payload)
+        .send();
+
+    let resp = tokio::select! {
+        _ = cancel_token.cancelled() => return Ok(String::new()),
+        res = tokio::time::timeout(REQUEST_HEADER_TIMEOUT, send_fut) => {
+            res.map_err(|_| format!("Model '{model}' phản hồi quá chậm."))?
+                .map_err(|e| format!("Lỗi kết nối tới '{model}': {e}"))?
+        }
+    };
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("API ({model}, HTTP {code}): {body}"));
+    }
+
+    match consume_sse_stream(
+        resp,
+        model,
+        StreamFormat::OpenAiSse,
+        generation_id,
+        active_generation_id,
+        cancel_token,
+        app,
+        telemetry_seed,
+        started,
+    )
+    .await
+    {
+        Ok(text) => Ok(text),
+        Err(StreamAttemptError::Cancelled) => Ok(String::new()),
+        Err(StreamAttemptError::BeforeTokens { message, .. })
+        | Err(StreamAttemptError::MidStream { message }) => Err(message),
+    }
+}
+
 async fn send_gemini_request(
     client: &reqwest::Client,
     api_key: &str,
     model_name: &str,
     payload: &serde_json::Value,
+    cancel_token: &CancellationToken,
 ) -> Result<reqwest::Response, (u16, String)> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse"
@@ -304,18 +515,21 @@ async fn send_gemini_request(
         .json(payload)
         .send();
 
-    let resp = tokio::time::timeout(REQUEST_HEADER_TIMEOUT, send_fut)
-        .await
-        .map_err(|_| {
-            (
-                504u16,
-                format!(
-                    "Model '{model_name}' phản hồi quá chậm (>{}s).",
-                    REQUEST_HEADER_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|e| (0u16, format!("Lỗi kết nối mạng tới Gemini: {e}")))?;
+    let resp = tokio::select! {
+        _ = cancel_token.cancelled() => return Err((0u16, String::new())),
+        res = tokio::time::timeout(REQUEST_HEADER_TIMEOUT, send_fut) => {
+            res.map_err(|_| {
+                (
+                    504u16,
+                    format!(
+                        "Model '{model_name}' phản hồi quá chậm (>{}s).",
+                        REQUEST_HEADER_TIMEOUT.as_secs()
+                    ),
+                )
+            })?
+            .map_err(|e| (0u16, format!("Lỗi kết nối mạng tới Gemini: {e}")))?
+        }
+    };
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -344,16 +558,15 @@ async fn send_gemini_request(
                         gen_cfg.remove("temperature");
                     }
                 }
-                if let Ok(Ok(retry_resp)) = tokio::time::timeout(
-                    REQUEST_HEADER_TIMEOUT,
-                    client
-                        .post(&url)
-                        .header("x-goog-api-key", api_key.trim())
-                        .json(&stripped)
-                        .send(),
-                )
-                .await
-                {
+                let retry_fut = client
+                    .post(&url)
+                    .header("x-goog-api-key", api_key.trim())
+                    .json(&stripped)
+                    .send();
+                if let Some(Ok(Ok(retry_resp))) = tokio::select! {
+                    _ = cancel_token.cancelled() => return Err((0u16, String::new())),
+                    r = tokio::time::timeout(REQUEST_HEADER_TIMEOUT, retry_fut) => Some(r),
+                } {
                     if retry_resp.status().is_success() {
                         return Ok(retry_resp);
                     }
@@ -373,8 +586,7 @@ async fn send_gemini_request(
 async fn stream_gemini(
     app: &AppHandle,
     client: &reqwest::Client,
-    api_key: &str,
-    model: &str,
+    config: &AppConfig,
     system_prompt: &str,
     history: &[ChatTurn],
     question: Option<&str>,
@@ -382,19 +594,23 @@ async fn stream_gemini(
     generation_id: u64,
     active_generation_id: &Arc<AtomicU64>,
     cooldowns: &ModelCooldowns,
+    cancel_token: &CancellationToken,
+    telemetry_seed: &TelemetrySeed,
+    started: Instant,
 ) -> Result<String, String> {
-    if api_key.trim().is_empty() {
+    let api_key = config.gemini_api_key.trim();
+    if api_key.is_empty() {
         return Err("Chưa nhập Gemini API Key trong phần Cài đặt (⚙).".to_string());
     }
 
-    let primary_model = if model.trim().is_empty() {
-        "gemini-4-hydrogen"
+    let primary_model = if config.llm_model.trim().starts_with("gemini") {
+        config.llm_model.trim()
     } else {
-        model.trim()
+        "gemini-2.5-flash"
     };
 
-    let mut contents = Vec::new();
-    for turn in history.iter().rev().take(6).rev() {
+    let mut contents = Vec::with_capacity(history.len() + 1);
+    for turn in history {
         let role = if turn.role == "assistant" {
             "model"
         } else {
@@ -416,39 +632,55 @@ async fn stream_gemini(
 
     for round in 0..2 {
         if round == 1 {
-            if active_generation_id.load(Ordering::SeqCst) != generation_id {
+            if cancel_token.is_cancelled()
+                || active_generation_id.load(Ordering::SeqCst) != generation_id
+            {
                 return Ok(String::new());
             }
-            tokio::time::sleep(RETRY_BACKOFF).await;
+            tokio::select! {
+                _ = cancel_token.cancelled() => return Ok(String::new()),
+                _ = tokio::time::sleep(RETRY_BACKOFF) => {}
+            }
         }
 
         let round_candidates: Vec<&String> = if round == 0 {
             candidates.iter().collect()
         } else {
-            // Second pass: retry only top 2 fastest candidates.
             candidates.iter().take(2).collect()
         };
 
         for (idx, candidate_model) in round_candidates.iter().enumerate() {
-            if active_generation_id.load(Ordering::SeqCst) != generation_id {
+            if cancel_token.is_cancelled()
+                || active_generation_id.load(Ordering::SeqCst) != generation_id
+            {
                 return Ok(String::new());
             }
 
-            let payload = build_gemini_payload(candidate_model, system_prompt, &contents);
-            let resp = match send_gemini_request(client, api_key, candidate_model, &payload).await {
-                Ok(r) => r,
-                Err((code, err_msg)) => {
-                    if let Some(cd) = cooldown_for_error(code) {
-                        cooldowns.mark(candidate_model, code, cd);
+            let payload = build_gemini_payload(
+                candidate_model,
+                system_prompt,
+                &contents,
+                config.enable_google_search,
+            );
+            let resp =
+                match send_gemini_request(client, api_key, candidate_model, &payload, cancel_token)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err((code, err_msg)) => {
+                        if cancel_token.is_cancelled() {
+                            return Ok(String::new());
+                        }
+                        if let Some(cd) = cooldown_for_error(code) {
+                            cooldowns.mark(candidate_model, code, cd);
+                        }
+                        errors.push(format!("{candidate_model}: {err_msg}"));
+                        if matches!(code, 401 | 403) || !is_retryable_status(code) {
+                            return Err(err_msg);
+                        }
+                        continue;
                     }
-                    errors.push(format!("{candidate_model}: {err_msg}"));
-                    // Auth errors (401/403) won't be fixed by switching models.
-                    if matches!(code, 401 | 403) || !is_retryable_status(code) {
-                        return Err(err_msg);
-                    }
-                    continue;
-                }
-            };
+                };
 
             if candidate_model.as_str() != primary_model {
                 let reason = if let Some(code) = primary_cooled_code {
@@ -474,14 +706,20 @@ async fn stream_gemini(
             match consume_sse_stream(
                 resp,
                 candidate_model,
+                StreamFormat::GeminiSse,
                 generation_id,
                 active_generation_id,
+                cancel_token,
                 app,
+                telemetry_seed,
+                started,
             )
             .await
             {
                 Ok(text) => {
-                    if active_generation_id.load(Ordering::SeqCst) != generation_id {
+                    if cancel_token.is_cancelled()
+                        || active_generation_id.load(Ordering::SeqCst) != generation_id
+                    {
                         return Ok(text);
                     }
                     if text.trim().is_empty() {
@@ -492,6 +730,7 @@ async fn stream_gemini(
                     }
                     return Ok(text);
                 }
+                Err(StreamAttemptError::Cancelled) => return Ok(String::new()),
                 Err(StreamAttemptError::BeforeTokens { code, message }) => {
                     if let Some(cd) = cooldown_for_error(code) {
                         cooldowns.mark(candidate_model, code, cd);
@@ -529,7 +768,7 @@ enum SseFrame {
     Blocked(String),
 }
 
-fn parse_sse_frame(data: &str, model: &str) -> Option<SseFrame> {
+fn parse_sse_frame(data: &str, model: &str, format: StreamFormat) -> Option<SseFrame> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
 
     if let Some(err_obj) = parsed.get("error") {
@@ -540,68 +779,91 @@ fn parse_sse_frame(data: &str, model: &str) -> Option<SseFrame> {
             .to_string();
         return Some(SseFrame::Error {
             code,
-            message: format_gemini_error(code, model, &json!({ "error": { "message": msg } }).to_string()),
+            message: format_gemini_error(
+                code,
+                model,
+                &json!({ "error": { "message": msg } }).to_string(),
+            ),
         });
     }
 
-    if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
-        let mut out = String::new();
-        for part in parts {
-            // Skip internal thinking parts emitted by Gemini 4 / 3.x reasoning models
-            if part["thought"].as_bool() == Some(true) {
-                continue;
-            }
-            if let Some(t) = part["text"].as_str() {
-                out.push_str(t);
+    match format {
+        StreamFormat::OpenAiSse => {
+            if let Some(delta) = parsed["choices"][0]["delta"]["content"].as_str() {
+                if !delta.is_empty() {
+                    return Some(SseFrame::Delta(delta.to_string()));
+                }
             }
         }
-        if !out.is_empty() {
-            return Some(SseFrame::Delta(out));
-        }
-    }
+        StreamFormat::GeminiSse => {
+            if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
+                let mut out = String::new();
+                for part in parts {
+                    if part["thought"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    if let Some(t) = part["text"].as_str() {
+                        out.push_str(t);
+                    }
+                }
+                if !out.is_empty() {
+                    return Some(SseFrame::Delta(out));
+                }
+            }
 
-    if let Some(reason) = parsed["candidates"][0]["finishReason"].as_str() {
-        if matches!(reason, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT") {
-            return Some(SseFrame::Blocked(format!(
-                "Model '{model}' từ chối trả lời do bộ lọc an toàn ({reason})."
-            )));
+            if let Some(reason) = parsed["candidates"][0]["finishReason"].as_str() {
+                if matches!(reason, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT") {
+                    return Some(SseFrame::Blocked(format!(
+                        "Model '{model}' từ chối trả lời do bộ lọc an toàn ({reason})."
+                    )));
+                }
+            }
         }
     }
 
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn consume_sse_stream(
     resp: reqwest::Response,
     model: &str,
+    format: StreamFormat,
     generation_id: u64,
     active_generation_id: &Arc<AtomicU64>,
+    cancel_token: &CancellationToken,
     app: &AppHandle,
+    telemetry_seed: &TelemetrySeed,
+    started: Instant,
 ) -> Result<String, StreamAttemptError> {
     let mut byte_stream = resp.bytes_stream();
-    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut full_text = String::new();
+    let mut first_token_emitted = false;
 
     loop {
-        if active_generation_id.load(Ordering::SeqCst) != generation_id {
-            break;
+        if cancel_token.is_cancelled()
+            || active_generation_id.load(Ordering::SeqCst) != generation_id
+        {
+            return Err(StreamAttemptError::Cancelled);
         }
 
-        let next_chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, byte_stream.next()).await;
-        let chunk_opt = match next_chunk {
-            Ok(opt) => opt,
-            Err(_) => {
-                let msg = format!(
-                    "Luồng stream từ '{model}' bị treo quá {}s.",
-                    STREAM_CHUNK_TIMEOUT.as_secs()
-                );
-                if full_text.is_empty() {
-                    return Err(StreamAttemptError::BeforeTokens {
-                        code: 504,
-                        message: msg,
-                    });
+        let chunk_opt = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(StreamAttemptError::Cancelled),
+            next_chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, byte_stream.next()) => {
+                match next_chunk {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        let msg = format!(
+                            "Luồng stream từ '{model}' bị treo quá {}s.",
+                            STREAM_CHUNK_TIMEOUT.as_secs()
+                        );
+                        if full_text.is_empty() {
+                            return Err(StreamAttemptError::BeforeTokens { code: 504, message: msg });
+                        }
+                        return Err(StreamAttemptError::MidStream { message: msg });
+                    }
                 }
-                return Err(StreamAttemptError::MidStream { message: msg });
             }
         };
 
@@ -633,12 +895,36 @@ async fn consume_sse_stream(
                 if data.is_empty() || data == "[DONE]" {
                     continue;
                 }
-                match parse_sse_frame(data, model) {
+                match parse_sse_frame(data, model, format) {
                     Some(SseFrame::Delta(token)) => {
                         if !token.is_empty() {
+                            if cancel_token.is_cancelled()
+                                || active_generation_id.load(Ordering::SeqCst) != generation_id
+                            {
+                                return Err(StreamAttemptError::Cancelled);
+                            }
+                            if !first_token_emitted {
+                                first_token_emitted = true;
+                                let llm_ttft_ms = started.elapsed().as_millis() as u64;
+                                let total_e2e_ms = telemetry_seed
+                                    .vad_end_at
+                                    .map(|t| t.elapsed().as_millis() as u64)
+                                    .unwrap_or(telemetry_seed.stt_ms + llm_ttft_ms);
+                                let _ = app.emit(
+                                    "pipeline:telemetry",
+                                    PipelineTelemetryEvent {
+                                        generation_id,
+                                        stt_ms: telemetry_seed.stt_ms,
+                                        llm_ttft_ms,
+                                        total_e2e_ms,
+                                        stt_provider: telemetry_seed.stt_provider.clone(),
+                                        llm_provider: model.to_string(),
+                                    },
+                                );
+                            }
                             full_text.push_str(&token);
                             let _ = app.emit(
-                                "ai:token",
+                                "llm-delta",
                                 TokenEvent {
                                     generation_id,
                                     token,
@@ -672,17 +958,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_gemini_4_hydrogen_and_english_system_prompt() {
+    fn defaults_to_fast_gemini_25_flash_and_english_system_prompt() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.stt_model, "gemini-3.5-transcribe");
-        assert_eq!(cfg.llm_model, "gemini-4-hydrogen");
+        assert_eq!(cfg.stt_model, "gemini-2.5-flash-lite");
+        assert_eq!(cfg.llm_model, "gemini-2.5-flash");
         assert_eq!(cfg.response_language, "English");
+        assert!(!cfg.enable_google_search);
         assert!(!cfg.auto_attach_screen_on_voice);
 
         let prompt = build_system_prompt(&cfg);
-        assert!(prompt.contains("NEVER Refuse or Claim Ignorance"));
-        assert!(prompt.contains("Screen Capture / Coding Test Mode"));
-        assert!(prompt.contains("140–240 words"));
+        assert!(prompt.contains("very first 5 words"));
         assert!(prompt.contains("EXCLUSIVELY in natural spoken English"));
     }
 
@@ -695,8 +980,7 @@ mod tests {
         assert_eq!(cfg.response_language, "Bilingual");
 
         let prompt = build_system_prompt(&cfg);
-        assert!(prompt.contains("Smart CV Grounding"));
-        assert!(prompt.contains("BILINGUAL MODE:"));
+        assert!(prompt.contains("BILINGUAL:"));
         assert!(prompt.contains("Built distributed Go billing service"));
     }
 
@@ -710,20 +994,24 @@ mod tests {
     }
 
     #[test]
-    fn builds_model_specific_payloads_without_deprecated_temperature() {
+    fn builds_model_specific_payloads_with_zero_thinking_and_optional_search() {
         let contents = vec![json!({ "role": "user", "parts": [{ "text": "Hi" }] })];
 
-        let hydrogen = build_gemini_payload("gemini-4-hydrogen", "sys", &contents);
+        let g25 = build_gemini_payload("gemini-2.5-flash", "sys", &contents, false);
+        assert_eq!(g25["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert!(g25.get("tools").is_none());
+
+        let hydrogen = build_gemini_payload("gemini-4-hydrogen", "sys", &contents, true);
         assert_eq!(hydrogen["tools"], json!([{ "google_search": {} }]));
-        assert_eq!(hydrogen["generationConfig"]["maxOutputTokens"], 4096);
+        assert_eq!(hydrogen["generationConfig"]["maxOutputTokens"], 1024);
         assert_eq!(
             hydrogen["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "low"
         );
         assert!(hydrogen["generationConfig"].get("temperature").is_none());
 
-        let lite = build_gemini_payload("gemini-3.5-flash-lite", "sys", &contents);
-        assert_eq!(lite["tools"], json!([{ "google_search": {} }]));
+        let lite = build_gemini_payload("gemini-3.5-flash-lite", "sys", &contents, false);
+        assert!(lite.get("tools").is_none());
         assert_eq!(
             lite["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "minimal"
@@ -734,22 +1022,45 @@ mod tests {
     #[test]
     fn cooldown_skips_overloaded_primary_and_falls_back_cleanly() {
         let cd = ModelCooldowns::default();
-        cd.mark("gemini-4-hydrogen", 503, Duration::from_secs(30));
+        cd.mark("gemini-2.5-flash", 503, Duration::from_secs(30));
 
-        let candidates = build_candidate_models("gemini-4-hydrogen", &cd);
-        assert!(!candidates.contains(&"gemini-4-hydrogen".to_string()));
-        assert_eq!(candidates.first().map(String::as_str), Some("gemini-3.5-flash-lite"));
+        let candidates = build_candidate_models("gemini-2.5-flash", &cd);
+        assert!(!candidates.contains(&"gemini-2.5-flash".to_string()));
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("gemini-2.5-flash-lite")
+        );
     }
 
     #[test]
-    fn parses_mid_stream_sse_error_frame() {
-        let raw = r#"{"error":{"code":503,"message":"The model is overloaded. Please try again later."}}"#;
-        match parse_sse_frame(raw, "gemini-4-hydrogen") {
+    fn parses_mid_stream_sse_error_and_openai_delta_frames() {
+        let raw = r#"{"error":{"code":503,"message":"The model is overloaded."}}"#;
+        match parse_sse_frame(raw, "gemini-2.5-flash", StreamFormat::GeminiSse) {
             Some(SseFrame::Error { code, message }) => {
                 assert_eq!(code, 503);
                 assert!(message.contains("503"));
             }
             _ => panic!("Expected SSE error frame"),
         }
+
+        let oai = r#"{"choices":[{"delta":{"content":"Use Redis"}}]}"#;
+        match parse_sse_frame(oai, "llama-3.3-70b-versatile", StreamFormat::OpenAiSse) {
+            Some(SseFrame::Delta(text)) => assert_eq!(text, "Use Redis"),
+            _ => panic!("Expected OpenAI delta frame"),
+        }
+    }
+
+    #[test]
+    fn sliding_context_window_caps_turns_and_length() {
+        let mut turns = Vec::new();
+        for i in 0..10 {
+            turns.push(ChatTurn {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: "x".repeat(600),
+            });
+        }
+        let compact = select_sliding_history(&turns);
+        assert_eq!(compact.len(), 4);
+        assert!(compact[1].content.len() <= 423);
     }
 }

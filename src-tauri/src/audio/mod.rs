@@ -4,7 +4,7 @@ pub mod wav;
 
 use crate::audio::resampler::downsample_to_16k_mono;
 use crate::audio::vad::{VadConfig, VadProcessor};
-use crate::audio::wav::encode_wav_16khz_mono;
+use crate::audio::wav::{encode_wav_16khz_mono, f32_samples_to_pcm16_le};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde::Serialize;
@@ -29,11 +29,19 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct AudioUtterance {
+    pub wav_bytes: Vec<u8>,
+    pub vad_end_at: Instant,
+    pub is_preview: bool,
+}
+
 pub struct AudioCaptureManager {
     running: Arc<AtomicBool>,
     flush_requested: Arc<AtomicBool>,
     vad_config: Arc<Mutex<VadConfig>>,
     active_device: Arc<Mutex<String>>,
+    pcm_stream_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
 }
 
 impl AudioCaptureManager {
@@ -43,6 +51,7 @@ impl AudioCaptureManager {
             flush_requested: Arc::new(AtomicBool::new(false)),
             vad_config: Arc::new(Mutex::new(initial_vad)),
             active_device: Arc::new(Mutex::new(String::new())),
+            pcm_stream_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -52,12 +61,19 @@ impl AudioCaptureManager {
         }
     }
 
+    pub fn set_pcm_stream_sender(&self, sender: Option<mpsc::UnboundedSender<Vec<u8>>>) {
+        if let Ok(mut guard) = self.pcm_stream_tx.lock() {
+            *guard = sender;
+        }
+    }
+
     pub fn request_flush(&self) {
         self.flush_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.set_pcm_stream_sender(None);
     }
 
     pub fn is_running(&self) -> bool {
@@ -87,7 +103,7 @@ impl AudioCaptureManager {
     pub fn start(
         &self,
         app: AppHandle,
-        utterance_tx: mpsc::UnboundedSender<Vec<u8>>,
+        utterance_tx: mpsc::UnboundedSender<AudioUtterance>,
         preferred_device: Option<String>,
     ) -> Result<String, String> {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -134,61 +150,18 @@ impl AudioCaptureManager {
         let running = Arc::clone(&self.running);
         let flush_requested = Arc::clone(&self.flush_requested);
         let vad_config = Arc::clone(&self.vad_config);
+        let pcm_stream_tx = Arc::clone(&self.pcm_stream_tx);
         let dev_name_clone = device_name.clone();
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         std::thread::spawn(move || {
-            let initial_cfg = vad_config
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let vad = Arc::new(Mutex::new(VadProcessor::new(initial_cfg)));
-            let last_level_emit = Arc::new(Mutex::new(Instant::now()));
+            // Bounded non-blocking channel keeps the real-time cpal audio callback lock-free & fast.
+            let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(256);
 
-            let vad_cb = Arc::clone(&vad);
-            let vad_cfg_cb = Arc::clone(&vad_config);
-            let app_cb = app.clone();
-            let tx_cb = utterance_tx.clone();
-            let dev_cb = dev_name_clone.clone();
-            let emit_timer = Arc::clone(&last_level_emit);
-
-            let process_f32 = move |samples: &[f32]| {
-                let mono_16k = downsample_to_16k_mono(samples, src_rate, channels);
-                if mono_16k.is_empty() {
-                    return;
-                }
-
-                let (completed, rms, speech_active) = {
-                    let Ok(mut guard) = vad_cb.lock() else {
-                        return;
-                    };
-                    if let Ok(cfg) = vad_cfg_cb.lock() {
-                        guard.update_config(cfg.clone());
-                    }
-                    let (chunks, rms) = guard.push_samples(&mono_16k);
-                    (chunks, rms, guard.is_in_speech())
-                };
-
-                if let Ok(mut last) = emit_timer.lock() {
-                    if last.elapsed() >= Duration::from_millis(65) {
-                        *last = Instant::now();
-                        let _ = app_cb.emit(
-                            "audio:level",
-                            AudioLevelPayload {
-                                rms,
-                                speech_active,
-                                device_name: dev_cb.clone(),
-                            },
-                        );
-                    }
-                }
-
-                for chunk in completed {
-                    let wav = encode_wav_16khz_mono(&chunk);
-                    let _ = tx_cb.send(wav);
-                }
-            };
+            let raw_tx_f32 = raw_tx.clone();
+            let raw_tx_i16 = raw_tx.clone();
+            let raw_tx_u16 = raw_tx;
 
             let app_err = app.clone();
             let running_err = Arc::clone(&running);
@@ -200,7 +173,9 @@ impl AudioCaptureManager {
             let stream_res = match sample_format {
                 SampleFormat::F32 => device.build_input_stream(
                     &stream_config,
-                    move |data: &[f32], _| process_f32(data),
+                    move |data: &[f32], _| {
+                        let _ = raw_tx_f32.try_send(data.to_vec());
+                    },
                     err_fn,
                     None,
                 ),
@@ -209,7 +184,7 @@ impl AudioCaptureManager {
                     move |data: &[i16], _| {
                         let f32_buf: Vec<f32> =
                             data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                        process_f32(&f32_buf);
+                        let _ = raw_tx_i16.try_send(f32_buf);
                     },
                     err_fn,
                     None,
@@ -221,7 +196,7 @@ impl AudioCaptureManager {
                             .iter()
                             .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
                             .collect();
-                        process_f32(&f32_buf);
+                        let _ = raw_tx_u16.try_send(f32_buf);
                     },
                     err_fn,
                     None,
@@ -252,25 +227,112 @@ impl AudioCaptureManager {
 
             let _ = ready_tx.send(Ok(()));
 
+            let initial_cfg = vad_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let mut vad = VadProcessor::new(initial_cfg);
+            let mut last_level_emit = Instant::now();
+
             while running.load(Ordering::SeqCst) {
+                match raw_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(samples) => {
+                        let mono_16k = downsample_to_16k_mono(&samples, src_rate, channels);
+                        if mono_16k.is_empty() {
+                            continue;
+                        }
+
+                        // Forward raw 16kHz mono PCM16 immediately when WebSocket streaming STT is active.
+                        let streaming_ws_active = {
+                            if let Ok(guard) = pcm_stream_tx.lock() {
+                                if let Some(ref ws_tx) = *guard {
+                                    let pcm_bytes = f32_samples_to_pcm16_le(&mono_16k);
+                                    ws_tx.send(pcm_bytes).is_ok()
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if let Ok(cfg) = vad_config.lock() {
+                            vad.update_config(cfg.clone());
+                        }
+                        let vad_out = vad.push_samples_detailed(&mono_16k);
+                        let speech_active = vad.is_in_speech();
+
+                        if last_level_emit.elapsed() >= Duration::from_millis(60) {
+                            last_level_emit = Instant::now();
+                            let _ = app.emit(
+                                "audio:level",
+                                AudioLevelPayload {
+                                    rms: vad_out.latest_rms,
+                                    speech_active,
+                                    device_name: dev_name_clone.clone(),
+                                },
+                            );
+                        }
+
+                        // In HTTP/Gemini Web STT fallback mode, send progressive previews and completed utterances.
+                        if !streaming_ws_active {
+                            for preview in vad_out.progressive_previews {
+                                let wav = encode_wav_16khz_mono(&preview);
+                                let _ = utterance_tx.send(AudioUtterance {
+                                    wav_bytes: wav,
+                                    vad_end_at: Instant::now(),
+                                    is_preview: true,
+                                });
+                            }
+                            for utt in vad_out.completed {
+                                let wav = encode_wav_16khz_mono(&utt.samples);
+                                let _ = utterance_tx.send(AudioUtterance {
+                                    wav_bytes: wav,
+                                    vad_end_at: utt.vad_end_at,
+                                    is_preview: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
                 if flush_requested.swap(false, Ordering::SeqCst) {
-                    if let Ok(mut guard) = vad.lock() {
-                        if let Some(chunk) = guard.flush() {
-                            let wav = encode_wav_16khz_mono(&chunk);
-                            let _ = utterance_tx.send(wav);
+                    if let Some(utt) = vad.flush() {
+                        let streaming_ws_active = pcm_stream_tx
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|tx| !tx.is_closed()))
+                            .unwrap_or(false);
+                        if !streaming_ws_active {
+                            let wav = encode_wav_16khz_mono(&utt.samples);
+                            let _ = utterance_tx.send(AudioUtterance {
+                                wav_bytes: wav,
+                                vad_end_at: utt.vad_end_at,
+                                is_preview: false,
+                            });
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(30));
             }
 
-            // Flush any remaining active utterance on clean stop.
-            if let Ok(mut guard) = vad.lock() {
-                if let Some(chunk) = guard.flush() {
-                    let wav = encode_wav_16khz_mono(&chunk);
-                    let _ = utterance_tx.send(wav);
+            if let Some(utt) = vad.flush() {
+                let streaming_ws_active = pcm_stream_tx
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|tx| !tx.is_closed()))
+                    .unwrap_or(false);
+                if !streaming_ws_active {
+                    let wav = encode_wav_16khz_mono(&utt.samples);
+                    let _ = utterance_tx.send(AudioUtterance {
+                        wav_bytes: wav,
+                        vad_end_at: utt.vad_end_at,
+                        is_preview: false,
+                    });
                 }
             }
+
             drop(stream);
             let _ = app.emit(
                 "audio:level",

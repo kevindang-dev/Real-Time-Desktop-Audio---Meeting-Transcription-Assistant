@@ -15,15 +15,19 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Sparkles,
   Square,
 } from "lucide-react";
+import { AudioStatusPill } from "./components/AudioStatusPill";
+import { LiveTranscriptBar } from "./components/LiveTranscriptBar";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { TelemetryBadge } from "./components/TelemetryBadge";
 import { TeleprompterHUD } from "./components/TeleprompterHUD";
 import {
   type AppConfig,
   type AudioDeviceInfo,
-  type AudioLevelPayload,
   DEFAULT_CONFIG,
+  type GeminiWebSessionStatus,
   type PipelineErrorEvent,
   type ScreenCapturingEvent,
   type StealthStatus,
@@ -45,10 +49,10 @@ export function App() {
   const [selectedDevice, setSelectedDevice] = useState("");
   const [listening, setListening] = useState(false);
   const [pipelineStatus, setPipelineStatus] = useState<string>("idle");
-  const [rmsLevel, setRmsLevel] = useState(0);
-  const [speechActive, setSpeechActive] = useState(false);
 
-  const [questionText, setQuestionText] = useState("");
+  const [demoQuestion, setDemoQuestion] = useState<string | undefined>(
+    undefined
+  );
   const [answerText, setAnswerText] = useState("");
   const [activeWordIdx, setActiveWordIdx] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
@@ -58,8 +62,23 @@ export function App() {
   const [manualInput, setManualInput] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [webSessionStatus, setWebSessionStatus] =
+    useState<GeminiWebSessionStatus | null>(null);
+  const [primingSession, setPrimingSession] = useState(false);
 
   const activeGenRef = useRef<number>(0);
+  const hasFirstTokenRef = useRef<boolean>(false);
+  const pendingDeltaRef = useRef<string>("");
+  const rafIdRef = useRef<number | null>(null);
+
+  const cancelPendingDeltaFlush = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingDeltaRef.current = "";
+    hasFirstTokenRef.current = false;
+  }, []);
 
   // Sync CSS design variables with HUD typography & narrow reading column bounds
   useEffect(() => {
@@ -87,32 +106,31 @@ export function App() {
 
     const init = async () => {
       try {
-        const [loadedCfg, stealthInfo, audioDevs] = await Promise.all([
+        const [loadedCfg, stealthInfo, audioDevs, sessionSt] = await Promise.all([
           invoke<AppConfig>("get_config"),
           invoke<StealthStatus>("get_stealth_status"),
           invoke<AudioDeviceInfo[]>("list_audio_devices"),
+          invoke<GeminiWebSessionStatus>("get_gemini_web_session_status"),
         ]);
         if (cancelled) return;
         setConfig(loadedCfg);
         setStealth(stealthInfo);
         setClickThrough(stealthInfo.clickThrough);
         setDevices(audioDevs);
+        setWebSessionStatus(sessionSt);
       } catch (err) {
         console.warn("Running outside Tauri or init warning:", err);
       }
 
       try {
         await Promise.all([
-          register<AudioLevelPayload>("audio:level", (p) => {
-            setRmsLevel(p.rms);
-            setSpeechActive(p.speechActive);
-          }),
           register<string>("pipeline:status", (p) => {
             setPipelineStatus(p);
           }),
           register<TranscriptEvent>("stt:transcript", (p) => {
             activeGenRef.current = p.generationId;
-            setQuestionText(p.text);
+            cancelPendingDeltaFlush();
+            setDemoQuestion(undefined);
             setAnswerText("");
             setActiveWordIdx(0);
             setIsPaused(false);
@@ -122,7 +140,8 @@ export function App() {
           }),
           register<ScreenCapturingEvent>("screen:capturing", (p) => {
             activeGenRef.current = p.generationId;
-            setQuestionText(p.label);
+            cancelPendingDeltaFlush();
+            setDemoQuestion(undefined);
             setAnswerText("");
             setActiveWordIdx(0);
             setIsPaused(false);
@@ -131,16 +150,43 @@ export function App() {
             setErrorMsg(null);
             setNoticeMsg(null);
           }),
-          register<TokenEvent>("ai:token", (p) => {
+          register<TokenEvent>("llm-delta", (p) => {
             if (p.generationId !== activeGenRef.current) return;
-            setIsStreaming(true);
-            setAnswerText((prev) => prev + p.token);
+            // Zero-buffer first-token render: flush first token synchronously at 0ms delay,
+            // then coalesce high-frequency subsequent chunks within 1 animation frame.
+            if (!hasFirstTokenRef.current) {
+              hasFirstTokenRef.current = true;
+              setIsStreaming(true);
+              setAnswerText((prev) => prev + p.token);
+              return;
+            }
+            pendingDeltaRef.current += p.token;
+            if (rafIdRef.current === null) {
+              rafIdRef.current = window.requestAnimationFrame(() => {
+                rafIdRef.current = null;
+                const chunk = pendingDeltaRef.current;
+                if (chunk) {
+                  pendingDeltaRef.current = "";
+                  setAnswerText((prev) => prev + chunk);
+                }
+              });
+            }
           }),
           register<StreamDoneEvent>("ai:done", (p) => {
             if (p.generationId !== activeGenRef.current) return;
+            if (rafIdRef.current !== null) {
+              window.cancelAnimationFrame(rafIdRef.current);
+              rafIdRef.current = null;
+            }
+            const leftover = pendingDeltaRef.current;
+            pendingDeltaRef.current = "";
+            if (leftover) {
+              setAnswerText((prev) => prev + leftover);
+            }
             setIsStreaming(false);
           }),
           register<PipelineErrorEvent>("ai:error", (p) => {
+            cancelPendingDeltaFlush();
             setIsStreaming(false);
             setErrorMsg(`[Lỗi ${p.stage.toUpperCase()}] ${p.message}`);
           }),
@@ -154,14 +200,10 @@ export function App() {
           }),
           register<void>("audio:stopped", () => {
             setListening(false);
-            setRmsLevel(0);
-            setSpeechActive(false);
             setPipelineStatus((prev) => (prev === "listening" ? "idle" : prev));
           }),
           register<string>("audio:error", (p) => {
             setListening(false);
-            setRmsLevel(0);
-            setSpeechActive(false);
             setPipelineStatus((prev) => (prev === "listening" ? "idle" : prev));
             setErrorMsg(p);
           }),
@@ -178,7 +220,8 @@ export function App() {
           }),
           register<void>("hud:clear", () => {
             activeGenRef.current += 1;
-            setQuestionText("");
+            cancelPendingDeltaFlush();
+            setDemoQuestion(undefined);
             setAnswerText("");
             setActiveWordIdx(0);
             setIsStreaming(false);
@@ -191,6 +234,9 @@ export function App() {
           register<AppConfig>("config:updated", (cfg) => {
             setConfig(cfg);
           }),
+          register<GeminiWebSessionStatus>("gemini-web:session-status", (st) => {
+            setWebSessionStatus(st);
+          }),
         ]);
       } catch {
         // Ignore when previewed in plain browser
@@ -200,9 +246,10 @@ export function App() {
     init();
     return () => {
       cancelled = true;
+      cancelPendingDeltaFlush();
       unlistenAll.forEach((fn) => fn());
     };
-  }, []);
+  }, [cancelPendingDeltaFlush]);
 
   // Expand window slightly when settings drawer is open, snap back when closed
   useEffect(() => {
@@ -210,7 +257,7 @@ export function App() {
       try {
         const win = getCurrentWebviewWindow();
         await win.setSize(
-          new LogicalSize(620, showSettings ? 600 : 350)
+          new LogicalSize(620, showSettings ? 620 : 350)
         );
       } catch {
         // Ignore in web preview
@@ -246,8 +293,6 @@ export function App() {
     try {
       await invoke("stop_listening");
       setListening(false);
-      setRmsLevel(0);
-      setSpeechActive(false);
       setPipelineStatus((prev) => (prev === "listening" ? "idle" : prev));
     } catch (err) {
       setErrorMsg(String(err));
@@ -267,7 +312,8 @@ export function App() {
 
   const handleClear = async () => {
     activeGenRef.current += 1;
-    setQuestionText("");
+    cancelPendingDeltaFlush();
+    setDemoQuestion(undefined);
     setAnswerText("");
     setActiveWordIdx(0);
     setIsStreaming(false);
@@ -328,46 +374,41 @@ export function App() {
     setShowSettings(false);
     setErrorMsg(null);
     setNoticeMsg(null);
-    setQuestionText(
+    cancelPendingDeltaFlush();
+    setDemoQuestion(
       "How did you handle idempotency and observability in your microservices?"
     );
     setAnswerText(DEMO_ANSWER);
     setActiveWordIdx(0);
     setIsPaused(false);
     setIsStreaming(false);
+  }, [cancelPendingDeltaFlush]);
+
+  const handleSelectWord = useCallback((idx: number) => {
+    setActiveWordIdx(idx);
+    setIsPaused(false);
   }, []);
 
-  const meterBars = [0.4, 0.8, 1.0, 0.6].map((scale, idx) => {
-    const normalized = Math.min(1, rmsLevel * 18 * scale);
-    const heightPx = Math.max(2, Math.round(normalized * 11));
-    return <span key={idx} style={{ height: `${heightPx}px` }} />;
-  });
+  const handlePrimeSession = useCallback(async () => {
+    if (primingSession) return;
+    setPrimingSession(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const status = await invoke<GeminiWebSessionStatus>(
+        "prime_interview_session"
+      );
+      setWebSessionStatus(status);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setPrimingSession(false);
+    }
+  }, [primingSession]);
 
-  const statusLabel = isStreaming
-    ? "ĐANG STREAM"
-    : isPaused && answerText
-      ? "TẠM DỪNG"
-      : pipelineStatus === "reading_screen"
-        ? "Đang đọc màn hình..."
-        : pipelineStatus === "transcribing"
-          ? "STT..."
-          : pipelineStatus === "thinking"
-            ? "AI NGHĨ..."
-            : listening
-              ? speechActive
-                ? "CÓ GIỌNG"
-                : "ĐANG NGHE"
-              : "SẴN SÀNG";
-
-  const statusClass = isStreaming
-    ? "streaming"
-    : pipelineStatus === "reading_screen"
-      ? "streaming"
-      : isPaused && answerText
-        ? "paused"
-        : listening
-          ? "listening"
-          : "";
+  const isSessionPrimed = webSessionStatus
+    ? webSessionStatus.primed
+    : config.geminiWebPrimed;
 
   return (
     <div className={`hud-shell ${clickThrough ? "click-through" : ""}`}>
@@ -388,10 +429,57 @@ export function App() {
             />
             {stealth?.captureExcluded ? "ẨN MÀN" : "HUD"}
           </span>
-          <span className={`hud-status-pill ${statusClass}`}>
-            {listening && <span className="hud-meter">{meterBars}</span>}
-            {statusLabel}
-          </span>
+          <AudioStatusPill
+            listening={listening}
+            isStreaming={isStreaming}
+            isPaused={isPaused}
+            hasAnswer={Boolean(answerText)}
+            pipelineStatus={pipelineStatus}
+          />
+          {config.connectionMode === "gemini_web" && (
+            <>
+              <span
+                className={`hud-prime-pill ${
+                  isSessionPrimed ? "primed" : "unprimed"
+                }`}
+                title={
+                  isSessionPrimed
+                    ? `Đã nạp luật cho "${
+                        webSessionStatus?.chatName || config.geminiWebChatName
+                      }"${
+                        webSessionStatus?.primedUrl
+                          ? ` (${webSessionStatus.primedUrl})`
+                          : ""
+                      }`
+                    : `Chưa nạp luật cho "${
+                        webSessionStatus?.chatName || config.geminiWebChatName
+                      }". Bấm "Nạp luật 1 lần" để khởi tạo.`
+                }
+              >
+                {isSessionPrimed ? "Session: Primed ✓" : "Chưa nạp luật"}
+              </span>
+              <button
+                type="button"
+                className={`hud-btn hud-btn-prime ${
+                  isSessionPrimed ? "" : "needs-prime"
+                }`}
+                onClick={handlePrimeSession}
+                disabled={primingSession || clickThrough}
+                title={
+                  isSessionPrimed
+                    ? "Re-prime: Gửi lại Master Prompt 1 lần (khi vừa sửa CV hoặc skill)"
+                    : "Nạp luật 1 lần (Prime) vào cuộc trò chuyện cố định"
+                }
+              >
+                <Sparkles size={11} />
+                {primingSession
+                  ? "Đang nạp..."
+                  : isSessionPrimed
+                    ? "Re-prime"
+                    : "Nạp luật 1 lần"}
+              </button>
+            </>
+          )}
         </div>
 
         <div className="hud-actions">
@@ -491,6 +579,9 @@ export function App() {
           devices={devices}
           selectedDevice={selectedDevice}
           stealth={stealth}
+          sessionStatus={webSessionStatus}
+          primingSession={primingSession}
+          onPrimeSession={handlePrimeSession}
           onSelectDevice={handleSelectDevice}
           onSave={handleSaveConfig}
           onClose={() => setShowSettings(false)}
@@ -498,12 +589,7 @@ export function App() {
         />
       ) : (
         <>
-          {questionText && (
-            <div className="hud-question-bar" title={questionText}>
-              <strong>Câu hỏi:</strong>
-              {questionText}
-            </div>
-          )}
+          <LiveTranscriptBar demoQuestion={demoQuestion} />
 
           {noticeMsg && <div className="hud-notice-banner">{noticeMsg}</div>}
           {errorMsg && <div className="hud-error-banner">{errorMsg}</div>}
@@ -518,10 +604,7 @@ export function App() {
             isReadingScreen={pipelineStatus === "reading_screen"}
             activeIndex={activeWordIdx}
             onAdvanceWord={setActiveWordIdx}
-            onSelectWord={(idx) => {
-              setActiveWordIdx(idx);
-              setIsPaused(false);
-            }}
+            onSelectWord={handleSelectWord}
             onRunDemo={handleRunDemo}
           />
 
@@ -541,14 +624,17 @@ export function App() {
                 <Send size={11} />
               </button>
             </form>
-            <div className="hud-hotkey-strip">
-              <span>
-                <kbd>Alt+S</kbd> Đọc màn · <kbd>Alt+X</kbd> Thu/Dừng ·{" "}
-                <kbd>Alt+H</kbd> Ẩn · <kbd>Alt+P</kbd> Dừng chữ ·{" "}
-                <kbd>Alt+↑/↓</kbd> Tốc độ · <kbd>Alt+C</kbd> Xóa ·{" "}
-                <kbd>Alt+K</kbd>{" "}
-                {clickThrough ? "Mở khóa chuột" : "Xuyên chuột"}
-              </span>
+            <div className="hud-footer-bottom">
+              <div className="hud-hotkey-strip">
+                <span>
+                  <kbd>Alt+S</kbd> Đọc màn · <kbd>Alt+X</kbd> Thu/Dừng ·{" "}
+                  <kbd>Alt+H</kbd> Ẩn · <kbd>Alt+P</kbd> Dừng chữ ·{" "}
+                  <kbd>Alt+↑/↓</kbd> Tốc độ · <kbd>Alt+C</kbd> Xóa ·{" "}
+                  <kbd>Alt+K</kbd>{" "}
+                  {clickThrough ? "Mở khóa chuột" : "Xuyên chuột"}
+                </span>
+              </div>
+              <TelemetryBadge />
             </div>
           </footer>
         </>

@@ -240,7 +240,6 @@ export function getPronunciationHint(core: string): string | null {
     return PRONUNCIATION_HINTS[lower];
   }
 
-  // For camelCase/PascalCase terms (e.g. WebSocket, useEffect), separate spoken parts in the helper bar
   if (/[a-z][A-Z]/.test(core)) {
     const parts = core.split(/(?<=[a-z])(?=[A-Z])/);
     if (parts.length > 1) {
@@ -248,7 +247,6 @@ export function getPronunciationHint(core: string): string | null {
     }
   }
 
-  // Fallback gentle hyphenation ONLY in the pronunciation bar for unseen long words (>= 11 chars)
   if (core.length >= 11) {
     const chunks: string[] = [];
     let current = "";
@@ -362,13 +360,14 @@ export function analyzeWord(
  */
 export function buildPacedTokens(
   text: string,
-  options: PacingOptions
+  options: PacingOptions,
+  startId = 0
 ): PacedWord[] {
   if (!text.trim()) return [];
 
   const tokens: PacedWord[] = [];
   const lines = text.split(/\r?\n/);
-  let id = 0;
+  let id = startId;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const lineWords = lines[lineIdx].trim().split(/\s+/).filter(Boolean);
@@ -382,6 +381,79 @@ export function buildPacedTokens(
   }
 
   return tokens;
+}
+
+/**
+ * Incremental tokenizer for live streaming: reuses already-complete prefix tokens
+ * by object reference and only re-parses from the last safe whitespace/newline boundary.
+ */
+export function appendPacedTokens(
+  prevTokens: PacedWord[],
+  prevText: string,
+  nextText: string,
+  options: PacingOptions
+): PacedWord[] {
+  if (!nextText.trim()) return [];
+  if (
+    prevTokens.length === 0 ||
+    !prevText ||
+    !nextText.startsWith(prevText)
+  ) {
+    return buildPacedTokens(nextText, options, 0);
+  }
+
+  if (prevText === nextText) {
+    return prevTokens;
+  }
+
+  // Find the last whitespace inside prevText so the token touching the stream boundary is safely re-parsed.
+  const trimmedPrev = prevText.replace(/\s+$/, "");
+  let cutPos = -1;
+  for (let i = trimmedPrev.length - 1; i >= 0; i--) {
+    const ch = trimmedPrev[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      cutPos = i + 1;
+      break;
+    }
+  }
+
+  if (cutPos <= 0) {
+    return buildPacedTokens(nextText, options, 0);
+  }
+
+  // Count exact words in the frozen prefix [0..cutPos] so we keep their exact PacedWord object references.
+  const frozenText = nextText.slice(0, cutPos);
+  const frozenWordMatches = frozenText.trim().split(/\s+/).filter(Boolean);
+  const keepCount = frozenWordMatches.length;
+
+  if (keepCount === 0 || keepCount > prevTokens.length) {
+    return buildPacedTokens(nextText, options, 0);
+  }
+
+  // If a trailing newline was just appended right after the frozen prefix's last word, re-parse one extra word.
+  const safeKeepCount =
+    prevTokens[keepCount - 1].isLineBreakAfter === false &&
+    /[\r\n]/.test(nextText.slice(cutPos - 1, cutPos + 1))
+      ? keepCount - 1
+      : keepCount;
+
+  if (safeKeepCount <= 0) {
+    return buildPacedTokens(nextText, options, 0);
+  }
+
+  const tailStart =
+    safeKeepCount === keepCount
+      ? cutPos
+      : Math.max(0, frozenText.lastIndexOf(prevTokens[safeKeepCount].raw));
+
+  const tailTokens = buildPacedTokens(
+    nextText.slice(tailStart),
+    options,
+    safeKeepCount
+  );
+
+  const prefix = prevTokens.slice(0, safeKeepCount);
+  return prefix.concat(tailTokens);
 }
 
 export function recalculatePacing(

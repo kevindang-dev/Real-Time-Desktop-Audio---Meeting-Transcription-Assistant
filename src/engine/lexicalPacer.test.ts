@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   analyzeWord,
+  appendPacedTokens,
   buildPacedTokens,
   getPronunciationHint,
   recalculatePacing,
@@ -83,5 +84,28 @@ describe("Adaptive Lexical Teleprompter Engine", () => {
     const hint = getPronunciationHint("hyperparameterization");
     expect(hint).toBeTruthy();
     expect(hint).toContain("-");
+  });
+
+  it("incrementally appends streamed tokens while preserving completed prefix references", () => {
+    const t1 = appendPacedTokens([], "", "We use Redis", defaultOpts);
+    expect(t1.map((w) => w.raw)).toEqual(["We", "use", "Redis"]);
+
+    const t2 = appendPacedTokens(
+      t1,
+      "We use Redis",
+      "We use Redis locks for idempotency.",
+      defaultOpts
+    );
+    expect(t2.map((w) => w.raw)).toEqual([
+      "We",
+      "use",
+      "Redis",
+      "locks",
+      "for",
+      "idempotency.",
+    ]);
+    // Completed prefix tokens keep exact object identity for React.memo
+    expect(t2[0]).toBe(t1[0]);
+    expect(t2[1]).toBe(t1[1]);
   });
 });
